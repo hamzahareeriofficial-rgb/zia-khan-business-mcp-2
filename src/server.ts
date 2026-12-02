@@ -1,4 +1,3 @@
-
 import {
   createTenantContext,
   type TenantContext,
@@ -14,6 +13,29 @@ import {
   AuditAndIdempotencyGuard,
   IdempotencyConflictError,
 } from "./middleware/src/middleware/auditAndIdempotency.ts";
+
+const ALLOWED_ORDER_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "confirmed",
+  "processing",
+  "shipped",
+  "delivered",
+  "cancelled",
+  "refunded",
+]);
+
+function parseOrderStatus(rawStatus: unknown, required: boolean): OrderStatus | undefined {
+  if (rawStatus === undefined || rawStatus === null || rawStatus === "") {
+    if (required) {
+      throw new Error("Order status is required.");
+    }
+    return undefined;
+  }
+  if (typeof rawStatus !== "string" || !ALLOWED_ORDER_STATUSES.has(rawStatus)) {
+    throw new Error(`Invalid order status: ${String(rawStatus)}`);
+  }
+  return rawStatus as OrderStatus;
+}
 
 export interface McpToolRequest {
   tool:
@@ -84,6 +106,7 @@ export class BusinessMcpServer {
 
       switch (request.tool) {
         case "orders.create": {
+          const status = parseOrderStatus(payload.status, false);
           const input: CreateOrderInput = {
             id: String(payload.id ?? ""),
             tenantId: tenant.tenantId,
@@ -91,10 +114,7 @@ export class BusinessMcpServer {
             totalAmount: Number(payload.totalAmount),
             currency:
               typeof payload.currency === "string" ? payload.currency : undefined,
-            status:
-              typeof payload.status === "string"
-                ? (payload.status as OrderStatus)
-                : undefined,
+            status,
           };
           const created: OrderRecord = this.ordersRepo.createOrder(input);
           response = { ok: true, tenant, data: created };
@@ -116,7 +136,7 @@ export class BusinessMcpServer {
 
         case "orders.updateStatus": {
           const orderId = String(payload.orderId ?? "");
-          const status = String(payload.status ?? "") as OrderStatus;
+          const status = parseOrderStatus(payload.status, true) as OrderStatus;
           const updated = this.ordersRepo.updateOrderStatus(
             tenant.tenantId,
             orderId,
