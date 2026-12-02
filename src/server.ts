@@ -1,3 +1,4 @@
+
 import {
   createTenantContext,
   type TenantContext,
@@ -9,6 +10,10 @@ import {
   type OrderRecord,
   type OrderStatus,
 } from "./middleware/ordersRepo.ts";
+import {
+  AuditAndIdempotencyGuard,
+  IdempotencyConflictError,
+} from "./middleware/src/middleware/auditAndIdempotency.ts";
 
 export interface McpToolRequest {
   tool:
@@ -34,15 +39,48 @@ export class BusinessMcpServer {
   public readonly name = "zia-khan-business-mcp-2";
   public readonly version = "1.0.0";
   private readonly ordersRepo: OrdersRepo;
+  public readonly auditGuard: AuditAndIdempotencyGuard;
 
-  constructor(ordersRepo: OrdersRepo = new OrdersRepo()) {
+  constructor(
+    ordersRepo: OrdersRepo = new OrdersRepo(),
+    auditGuard: AuditAndIdempotencyGuard = new AuditAndIdempotencyGuard()
+  ) {
     this.ordersRepo = ordersRepo;
+    this.auditGuard = auditGuard;
   }
 
-  public async handleToolCall(request: McpToolRequest): Promise<McpToolResponse> {
+  public async handleToolCall(
+    request: McpToolRequest
+  ): Promise<McpToolResponse> {
+    const payload = request.payload ?? {};
+    const idempotencyKey =
+      typeof payload.idempotencyKey === "string"
+        ? payload.idempotencyKey
+        : undefined;
+
+    let tenant: TenantContext | undefined;
+
     try {
-      const tenant = createTenantContext(request.tenantId);
-      const payload = request.payload ?? {};
+      tenant = createTenantContext(request.tenantId);
+
+      const cached = this.auditGuard.getCachedResult<McpToolResponse>(
+        tenant.tenantId,
+        idempotencyKey
+      );
+      if (cached) {
+        this.auditGuard.recordAudit({
+          tenantId: tenant.tenantId,
+          tool: request.tool,
+          orderId:
+            typeof payload.orderId === "string" ? payload.orderId : undefined,
+          idempotencyKey,
+          status: "REPLAYED",
+          detail: "Returned cached response for duplicate idempotencyKey",
+        });
+        return cached;
+      }
+
+      let response: McpToolResponse;
 
       switch (request.tool) {
         case "orders.create": {
@@ -59,18 +97,21 @@ export class BusinessMcpServer {
                 : undefined,
           };
           const created: OrderRecord = this.ordersRepo.createOrder(input);
-          return { ok: true, tenant, data: created };
+          response = { ok: true, tenant, data: created };
+          break;
         }
 
         case "orders.get": {
           const orderId = String(payload.orderId ?? "");
           const order = this.ordersRepo.getOrder(tenant.tenantId, orderId);
-          return { ok: true, tenant, data: order };
+          response = { ok: true, tenant, data: order };
+          break;
         }
 
         case "orders.list": {
           const orders = this.ordersRepo.listOrders(tenant.tenantId);
-          return { ok: true, tenant, data: orders };
+          response = { ok: true, tenant, data: orders };
+          break;
         }
 
         case "orders.updateStatus": {
@@ -81,10 +122,18 @@ export class BusinessMcpServer {
             orderId,
             status
           );
-          return { ok: true, tenant, data: updated };
+          response = { ok: true, tenant, data: updated };
+          break;
         }
 
         default: {
+          this.auditGuard.recordAudit({
+            tenantId: tenant.tenantId,
+            tool: String(request.tool),
+            idempotencyKey,
+            status: "BLOCKED",
+            detail: `Unsupported MCP tool: ${String(request.tool)}`,
+          });
           return {
             ok: false,
             tenant,
@@ -95,7 +144,39 @@ export class BusinessMcpServer {
           };
         }
       }
+
+      this.auditGuard.saveResult(tenant.tenantId, idempotencyKey, response);
+      this.auditGuard.recordAudit({
+        tenantId: tenant.tenantId,
+        tool: request.tool,
+        orderId:
+          typeof response.data === "object" &&
+          response.data !== null &&
+          "id" in response.data
+            ? String((response.data as { id?: unknown }).id ?? "")
+            : typeof payload.orderId === "string"
+              ? payload.orderId
+              : undefined,
+        idempotencyKey,
+        status: "ALLOWED",
+        detail: `Executed ${request.tool} successfully`,
+      });
+
+      return response;
     } catch (err: unknown) {
+      if (tenant) {
+        this.auditGuard.recordAudit({
+          tenantId: tenant.tenantId,
+          tool: request.tool,
+          orderId:
+            typeof payload.orderId === "string" ? payload.orderId : undefined,
+          idempotencyKey,
+          status: "BLOCKED",
+          detail:
+            err instanceof Error ? err.message : "Request blocked by guard/error",
+        });
+      }
+
       if (err instanceof TenantError) {
         return {
           ok: false,
@@ -106,9 +187,21 @@ export class BusinessMcpServer {
         };
       }
 
+      if (err instanceof IdempotencyConflictError) {
+        return {
+          ok: false,
+          tenant,
+          error: {
+            code: err.code,
+            message: err.message,
+          },
+        };
+      }
+
       if (err instanceof Error) {
         return {
           ok: false,
+          tenant,
           error: {
             code: "BUSINESS_MCP_ERROR",
             message: err.message,
@@ -118,9 +211,11 @@ export class BusinessMcpServer {
 
       return {
         ok: false,
+        tenant,
         error: {
           code: "UNEXPECTED_ERROR",
-          message: "An unexpected error occurred while processing the MCP request.",
+          message:
+            "An unexpected error occurred while processing the MCP request.",
         },
       };
     }
