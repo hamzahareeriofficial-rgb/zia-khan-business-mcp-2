@@ -19,7 +19,7 @@ const ALLOWED_ORDER_STATUSES: ReadonlySet<string> = new Set([
   "confirmed",
   "processing",
   "shipped",
-  "delivered",
+  "delivered","fulfilled",
   "cancelled",
   "refunded",
 ]);
